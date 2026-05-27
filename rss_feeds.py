@@ -19,7 +19,7 @@ import os
 import re
 from pathlib import Path
 from typing import Awaitable, Callable
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
 import feedparser
@@ -41,7 +41,6 @@ RSS_SOURCES: list[tuple[str, str]] = [
     ('https://www.skysports.com/rss/12040', 'RSS · Sky Sports (football)'),
     ('https://feeds.bbci.co.uk/sport/football/rss.xml', 'RSS · BBC Sport (football)'),
     ('https://www.goal.com/en-us/feeds/news?fmt=rss', 'RSS · Goal.com'),
-    ('https://www.theguardian.com/football/rss', 'RSS · The Guardian (football)'),
     ('https://www.mirror.co.uk/sport/football/?service=rss', 'RSS · Mirror (football)'),
     ('https://e00-marca.uecdn.es/rss/futbol.xml', 'RSS · Marca (futbol)'),
 ]
@@ -68,7 +67,7 @@ def load_seen() -> set[str]:
     try:
         data = json.loads(SEEN_JSON.read_text(encoding='utf-8'))
         if isinstance(data, list):
-            return set(data[-SEEN_LIMIT:])
+            return {_normalize_seen_id(item) for item in data[-SEEN_LIMIT:] if isinstance(item, str)}
     except (json.JSONDecodeError, OSError):
         pass
     return set()
@@ -78,6 +77,12 @@ def save_seen(ids: set[str]) -> None:
     SEEN_JSON.parent.mkdir(parents=True, exist_ok=True)
     lst = sorted(list(ids))[-SEEN_LIMIT:]
     SEEN_JSON.write_text(json.dumps(lst, ensure_ascii=False), encoding='utf-8')
+
+
+def _normalize_seen_id(item_id: str) -> str:
+    if item_id.startswith('web|'):
+        return _web_entry_id(item_id[4:])
+    return item_id
 
 
 async def fetch_url(url: str, timeout_sec: float = 30) -> bytes:
@@ -143,6 +148,26 @@ def _extract_links_from_html(base_url: str, html: str) -> list[str]:
         seen_local.add(u)
         uniq.append(u)
     return uniq
+
+
+def _canonical_web_url(url: str) -> str:
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower() or 'https'
+    netloc = parsed.netloc.lower()
+    path = re.sub(r'/+', '/', parsed.path).rstrip('/')
+
+    if netloc in ('soccer.ru', 'www.soccer.ru'):
+        netloc = 'www.soccer.ru'
+        m = re.match(r'^/news/(\d+)', path, flags=re.I)
+        if m:
+            path = f'/news/{m.group(1)}'
+            return urlunparse((scheme, netloc, path, '', '', ''))
+
+    return urlunparse((scheme, netloc, path, '', '', ''))
+
+
+def _web_entry_id(url: str) -> str:
+    return f'web|{_canonical_web_url(url)}'
 
 
 def _build_item_text(article_url: str, html: str) -> str:
@@ -227,7 +252,7 @@ async def rss_worker(
                         raw = await fetch_url(page_url)
                         html = raw.decode('utf-8', errors='ignore')
                         for link in _extract_links_from_html(page_url, html):
-                            seen.add(f'web|{link}')
+                            seen.add(_web_entry_id(link))
                     except Exception as exc:
                         log(f'WEB seed error {page_url[:60]}...: {exc}')
 
@@ -275,28 +300,30 @@ async def rss_worker(
 
                     new_links: list[str] = []
                     for link in links:
-                        tid = f'web|{link}'
+                        tid = _web_entry_id(link)
                         if tid in seen:
                             continue
                         new_links.append(link)
+                        seen.add(tid)
                         if len(new_links) >= MAX_NEW_PER_SOURCE:
                             break
 
                     for link in new_links:
-                        tid = f'web|{link}'
+                        tid = _web_entry_id(link)
                         try:
                             article_raw = await fetch_url(link)
                             article_html = article_raw.decode('utf-8', errors='ignore')
                             text = _build_item_text(link, article_html)
                             processed = await on_new_item(text, source_label)
                             if not processed:
+                                seen.discard(tid)
                                 pause_cycle = True
                                 log(f'RSS/WEB: обработка отложена, повторим позже: {source_label}')
                                 break
-                            seen.add(tid)
                             save_seen(seen)
                             log(f'WEB → прокладка: {source_label}')
                         except Exception as exc:
+                            seen.discard(tid)
                             log(f'WEB item error {link[:60]}...: {exc}')
                             if pause_cycle:
                                 break

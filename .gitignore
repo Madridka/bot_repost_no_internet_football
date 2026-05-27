@@ -2,6 +2,6 @@ keys.py
 data/rss_seen.json
 .venv/
 .env
-session.session
+*.session
 __pycache__/
 .idea/
