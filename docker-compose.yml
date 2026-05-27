@@ -1,0 +1,11 @@
+version: "3.9"
+
+services:
+  no_internet_football:
+    build: .
+    container_name: no_internet_football
+    restart: always
+    volumes:
+      - ./:/app
+    env_file:
+      - .env

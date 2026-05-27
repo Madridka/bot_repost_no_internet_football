@@ -1,0 +1,4 @@
+Telethon == 1.41.2
+mistralai == 1.9.10
+python-dotenv == 1.1.1
+feedparser == 6.0.11
